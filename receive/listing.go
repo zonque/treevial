@@ -61,14 +61,16 @@ func row(b *strings.Builder, mark string, e object.TreeEntry, path string) {
 // ListingSince renders the objects that differ between two trees, in the format
 // [Graph.Listing] uses for a whole one, each row marked with how it changed:
 //
+//	~ 040000 tree 1c9e0f3a…	Device
+//	- 100644 blob 4b34d5e6…	Device/Serial
 //	~ 040000 tree 40018139…	Network
 //	~ 040000 tree 9d078488…	Network/Primary
 //	~ 100644 blob bc5d0b77…	Network/Primary/MTU
 //	+ 040000 tree 7f2a91c4…	Network/Secondary
 //	+ 100644 blob 0ed01311…	Network/Secondary/Address
-//	- 100644 blob 4b34d5e6…	Device/Serial
 //
-// Trees are included, not only the blobs, because that is what shows a change
+// Rows come in git's order, a removed entry where it stood. Trees are included,
+// not only the blobs, because that is what shows a change
 // dragging every tree above it along: one blob moved, and three trees had to
 // follow. A subtree whose hash has not moved is skipped whole, so the output is
 // proportional to the change rather than to the tree.

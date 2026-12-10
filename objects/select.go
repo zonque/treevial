@@ -4,6 +4,8 @@ import (
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/filemode"
 	"github.com/go-git/go-git/v5/plumbing/object"
+
+	"github.com/zonque/treevial/internal/treediff"
 )
 
 // SelectSince returns the objects a client needs in order to move from the tree
@@ -79,8 +81,8 @@ func (s *Store) held() int {
 // nothing, where collecting it in full costs a traversal of the whole tree the
 // client already had, every time, for every subscriber.
 //
-// Both entry lists are in git's canonical order, so the older one is advanced
-// in step with the newer rather than indexed, and no map is built per tree.
+// Both entry lists are in git's canonical order, so they are merged in one
+// pass — [treediff.Pairs] — rather than indexed, and no map is built per tree.
 //
 // What it cannot see is reuse across paths: an object the client holds under
 // another name looks new here and is selected again. That is a superset of
@@ -122,21 +124,20 @@ func (s *Store) selectCompared(from, to plumbing.Hash) ([]plumbing.Hash, error) 
 			}
 		}
 
-		held := 0
-
-		for _, e := range now {
-			// The old list is in the same order as the new one, so
-			// it only ever moves forwards.
-			for held < len(was) && earlier(was[held], e) {
-				held++
+		// What the older tree held at the same name and kind is the
+		// baseline for each entry; what it no longer holds is not this
+		// walk's concern, since nothing is sent for it.
+		for p := range treediff.Pairs(was, now) {
+			if p.After == nil {
+				continue
 			}
 
 			before := plumbing.ZeroHash
-			if held < len(was) && was[held].Name == e.Name && was[held].Mode == e.Mode {
-				before = was[held].Hash
+			if p.Before != nil {
+				before = p.Before.Hash
 			}
 
-			if err := descend(before, e.Hash, e.Mode == filemode.Dir); err != nil {
+			if err := descend(before, p.After.Hash, p.After.Mode == filemode.Dir); err != nil {
 				return err
 			}
 		}
@@ -149,20 +150,6 @@ func (s *Store) selectCompared(from, to plumbing.Hash) ([]plumbing.Hash, error) 
 	}
 
 	return out, nil
-}
-
-// earlier reports whether a sorts before b in git's canonical tree order,
-// which compares a directory as though its name ended in a slash.
-func earlier(a, b object.TreeEntry) bool {
-	return sortName(a) < sortName(b)
-}
-
-func sortName(e object.TreeEntry) string {
-	if e.Mode == filemode.Dir {
-		return e.Name + "/"
-	}
-
-	return e.Name
 }
 
 // selectExact collects what the client holds in full and selects everything the

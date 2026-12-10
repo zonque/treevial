@@ -8,6 +8,8 @@ import (
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/filemode"
 	"github.com/go-git/go-git/v5/plumbing/object"
+
+	"github.com/zonque/treevial/internal/treediff"
 )
 
 // Source reads the objects of a tree. *receive.Graph implements it, so a
@@ -64,91 +66,84 @@ func (m Mapper) ApplySince(dst any, src Source, old, new plumbing.Hash) error {
 // anything whose hash has not moved can be skipped.
 type treeView struct {
 	src Source
-	now map[string]object.TreeEntry
-	// was is the baseline's entries, or nil when there is no usable
-	// baseline — in which case nothing is ever reported as unchanged.
-	was map[string]object.TreeEntry
+	// entries holds what the tree has, by name, each paired with what the
+	// baseline had under that name and kind. With no usable baseline every
+	// pair has nothing before it, so nothing reads as unchanged.
+	entries map[string]treediff.Pair
 }
 
-func newTreeView(src Source, old, new plumbing.Hash) (treeView, error) {
-	entries, ok := src.Tree(new)
+// newTreeView pairs the tree at now with the one at was, tolerating a baseline
+// the source cannot resolve: without it every field simply counts as changed.
+func newTreeView(src Source, was, now plumbing.Hash) (treeView, error) {
+	entries, ok := src.Tree(now)
 	if !ok {
-		return treeView{}, fmt.Errorf("structtree: tree %s is not in the source", new)
+		return treeView{}, fmt.Errorf("structtree: tree %s is not in the source", now)
 	}
 
-	return treeView{src: src, now: byName(entries), was: baseline(src, old)}, nil
+	var baseline []object.TreeEntry
+	if !was.IsZero() {
+		baseline, _ = src.Tree(was)
+	}
+
+	view := treeView{src: src, entries: make(map[string]treediff.Pair, len(entries))}
+
+	// What the baseline alone had is of no interest: a field the tree no
+	// longer holds reads as missing whatever it was before.
+	for p := range treediff.Pairs(baseline, entries) {
+		if p.After != nil {
+			view.entries[p.After.Name] = p
+		}
+	}
+
+	return view, nil
 }
 
-// baseline indexes the old tree, tolerating a hash the source cannot resolve:
-// without it every field simply counts as changed.
-func baseline(src Source, old plumbing.Hash) map[string]object.TreeEntry {
-	if old.IsZero() {
-		return nil
+// entry looks up a field, reporting whether the baseline had it unchanged.
+// wantDir tells a subtree apart from a leaf, so a path whose kind has changed
+// reads as missing rather than being decoded as the wrong thing.
+func (t treeView) entry(name string, wantDir bool) (treediff.Pair, state) {
+	p, ok := t.entries[name]
+	if !ok || (p.After.Mode == filemode.Dir) != wantDir {
+		return treediff.Pair{}, missing
 	}
 
-	entries, ok := src.Tree(old)
-	if !ok {
-		return nil
+	if p.Unchanged() {
+		return p, unchanged
 	}
 
-	return byName(entries)
-}
-
-func byName(entries []object.TreeEntry) map[string]object.TreeEntry {
-	out := make(map[string]object.TreeEntry, len(entries))
-	for _, e := range entries {
-		out[e.Name] = e
-	}
-
-	return out
-}
-
-// entry looks up a field, reporting whether the baseline had it at the same
-// hash. wantDir tells a subtree apart from a leaf, so a path whose kind has
-// changed reads as missing rather than being decoded as the wrong thing.
-func (t treeView) entry(name string, wantDir bool) (object.TreeEntry, state) {
-	e, ok := t.now[name]
-	if !ok || (e.Mode == filemode.Dir) != wantDir {
-		return object.TreeEntry{}, missing
-	}
-
-	if was, had := t.was[name]; had && was.Hash == e.Hash && was.Mode == e.Mode {
-		return e, unchanged
-	}
-
-	return e, changed
+	return p, changed
 }
 
 func (t treeView) leaf(name string) ([]byte, state, error) {
-	e, st := t.entry(name, false)
+	p, st := t.entry(name, false)
 	if st != changed {
 		return nil, st, nil
 	}
 
-	data, ok := t.src.Blob(e.Hash)
+	data, ok := t.src.Blob(p.After.Hash)
 	if !ok {
-		return nil, missing, fmt.Errorf("blob %s is not in the source", e.Hash)
+		return nil, missing, fmt.Errorf("blob %s is not in the source", p.After.Hash)
 	}
 
 	return data, changed, nil
 }
 
 func (t treeView) subtree(name string) (view, state, error) {
-	e, st := t.entry(name, true)
+	p, st := t.entry(name, true)
 	if st != changed {
 		return nil, st, nil
 	}
 
-	entries, ok := t.src.Tree(e.Hash)
-	if !ok {
-		return nil, missing, fmt.Errorf("tree %s is not in the source", e.Hash)
+	// A pair only ever joins entries of one kind, so a baseline here is a
+	// subtree of the same name.
+	was := plumbing.ZeroHash
+	if p.Before != nil {
+		was = p.Before.Hash
 	}
 
-	sub := treeView{src: t.src, now: byName(entries)}
-
-	// Only compare against a baseline subtree of the same name.
-	if was, had := t.was[name]; had && was.Mode == filemode.Dir {
-		sub.was = baseline(t.src, was.Hash)
+	sub, err := newTreeView(t.src, was, p.After.Hash)
+	if err != nil {
+		return nil, missing, fmt.Errorf("tree %s is not in the source", p.After.Hash)
 	}
 
 	return sub, changed, nil
@@ -156,5 +151,5 @@ func (t treeView) subtree(name string) (view, state, error) {
 
 // children implements view.
 func (t treeView) children() ([]string, error) {
-	return slices.Sorted(maps.Keys(t.now)), nil
+	return slices.Sorted(maps.Keys(t.entries)), nil
 }

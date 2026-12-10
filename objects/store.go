@@ -24,13 +24,13 @@ import (
 	"sync"
 
 	"github.com/go-git/go-git/v5/plumbing"
-	"github.com/go-git/go-git/v5/plumbing/filemode"
 	"github.com/go-git/go-git/v5/plumbing/format/packfile"
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/go-git/go-git/v5/plumbing/storer"
 	"github.com/go-git/go-git/v5/storage/memory"
 
 	"github.com/zonque/treevial/internal/packread"
+	"github.com/zonque/treevial/internal/treediff"
 )
 
 // Store keeps git objects in memory. It is the server's view of the object
@@ -195,8 +195,8 @@ func (s *Store) AddTree(entries []object.TreeEntry) (plumbing.Hash, error) {
 	// and a map's keys sorted. Checking costs one pass of comparisons where
 	// sorting costs many, and go-git's comparison builds a string per
 	// comparison, so the pass that is skipped is the expensive one.
-	if !slices.IsSortedFunc(sorted, compareEntries) {
-		slices.SortFunc(sorted, compareEntries)
+	if !slices.IsSortedFunc(sorted, treediff.Compare) {
+		slices.SortFunc(sorted, treediff.Compare)
 	}
 
 	tree := &object.Tree{Entries: sorted}
@@ -464,43 +464,4 @@ func (s *Store) ReplaceBlob(root plumbing.Hash, path string, content []byte) (pl
 	}
 
 	return rebuild(root, parts)
-}
-
-// compareEntries orders two entries the way git does, which is as though a
-// directory's name ended in a slash.
-//
-// It is [object.TreeEntrySorter]'s rule without that name being built: the
-// sorter returns name + "/" for a directory, so sorting a tree of ten thousand
-// subtrees allocates a string for every comparison it makes. The slash is
-// compared where it would have been instead.
-func compareEntries(a, b object.TreeEntry) int {
-	la, lb := sortLen(a), sortLen(b)
-
-	for i := range min(la, lb) {
-		ca, cb := sortByte(a, i), sortByte(b, i)
-		if ca != cb {
-			return int(ca) - int(cb)
-		}
-	}
-
-	return la - lb
-}
-
-// sortLen is the length of the name an entry sorts under.
-func sortLen(e object.TreeEntry) int {
-	if e.Mode == filemode.Dir {
-		return len(e.Name) + 1
-	}
-
-	return len(e.Name)
-}
-
-// sortByte is one byte of the name an entry sorts under. Only a directory is
-// ever asked past the end of its own name, and the byte there is the slash.
-func sortByte(e object.TreeEntry, i int) byte {
-	if i < len(e.Name) {
-		return e.Name[i]
-	}
-
-	return '/'
 }

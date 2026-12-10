@@ -11,12 +11,13 @@ package packread
 import (
 	"bytes"
 	"fmt"
-
 	"io"
 
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/format/packfile"
 	"github.com/go-git/go-git/v5/plumbing/object"
+
+	"github.com/zonque/treevial/internal/treediff"
 )
 
 // Handler receives the objects of a packfile in stream order.
@@ -106,6 +107,14 @@ func decodeTreeEntries(content []byte) ([]object.TreeEntry, error) {
 	tree := &object.Tree{}
 	if err := tree.Decode(obj); err != nil {
 		return nil, err
+	}
+
+	// Every tree git writes is in this order, and everything that compares
+	// two trees merges them on the assumption that it is. go-git's decoder
+	// does not check, so a tree that breaks it is refused here rather than
+	// compared wrongly later.
+	if !treediff.Canonical(tree.Entries) {
+		return nil, fmt.Errorf("entries are not in git's order, or a name repeats")
 	}
 
 	return tree.Entries, nil

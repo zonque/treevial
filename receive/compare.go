@@ -4,6 +4,8 @@ import (
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/filemode"
 	"github.com/go-git/go-git/v5/plumbing/object"
+
+	"github.com/zonque/treevial/internal/treediff"
 )
 
 // visitor is told about one entry the comparison or the walk below reached: how
@@ -16,80 +18,59 @@ import (
 type visitor func(kind ChangeKind, e object.TreeEntry, path string) error
 
 // compare walks two trees side by side and reports every entry that differs,
-// in the order the newer tree holds them, followed by what has gone in the
-// order the older one held it.
+// in git's canonical order, which interleaves what has gone with what has
+// arrived just as "git diff-tree" does.
 //
 // A subtree whose hash and mode have not moved is skipped whole, so the work is
 // proportional to the change rather than to the tree. That is the same pruning
-// the sending side does to decide what to transmit, and it is why reporting a
-// small change is cheap however large the whole is.
+// the sending side does to decide what to transmit — both are
+// [treediff.Pairs] — and it is why reporting a small change is cheap however
+// large the whole is.
+//
+// A path that swapped between blob and tree is two entries to git, so it reads
+// as the old thing going away and the new one arriving, since nothing about it
+// survived.
 //
 // A zero hash on either side stands for an empty tree, so comparing against one
 // reports the other whole.
 //
 // Both [Graph.Diff] and [Graph.ListingSince] are this walk with a visitor of
-// their own. They used to be two copies of it, which had to be kept agreeing by
-// hand.
+// their own.
 func (g *Graph) compare(old, new plumbing.Hash, prefix string, visit visitor) error {
 	if old == new {
 		return nil
 	}
 
-	was, err := g.entriesByName(old)
+	was, err := g.entriesOrEmpty(old)
 	if err != nil {
 		return err
 	}
 
-	now, err := g.entriesByName(new)
+	now, err := g.entriesOrEmpty(new)
 	if err != nil {
 		return err
 	}
 
-	for _, e := range g.ordered(new) {
-		path := prefix + e.Name
-
-		before, existed := was[e.Name]
+	for p := range treediff.Pairs(was, now) {
+		var err error
 
 		switch {
-		case existed && before.Hash == e.Hash && before.Mode == e.Mode:
+		case p.Unchanged():
 			continue
-
-		case existed && (before.Mode == filemode.Dir) != (e.Mode == filemode.Dir):
-			// A path that swapped between file and directory kept
-			// nothing, so it reads most clearly as the old thing
-			// going away and the new one arriving.
-			if err := g.whole(Deleted, before, path, visit); err != nil {
-				return err
-			}
-
-			if err := g.whole(Added, e, path, visit); err != nil {
-				return err
-			}
-
-		case !existed:
-			if err := g.whole(Added, e, path, visit); err != nil {
-				return err
-			}
-
+		case p.After == nil:
+			err = g.whole(Deleted, *p.Before, prefix+p.Before.Name, visit)
+		case p.Before == nil:
+			err = g.whole(Added, *p.After, prefix+p.After.Name, visit)
 		default:
-			if err := visit(Modified, e, path); err != nil {
-				return err
-			}
+			path := prefix + p.After.Name
 
-			if e.Mode == filemode.Dir {
-				if err := g.compare(before.Hash, e.Hash, path+"/", visit); err != nil {
-					return err
-				}
+			err = visit(Modified, *p.After, path)
+			if err == nil && p.After.Mode == filemode.Dir {
+				err = g.compare(p.Before.Hash, p.After.Hash, path+"/", visit)
 			}
 		}
-	}
 
-	for _, e := range g.ordered(old) {
-		if _, still := now[e.Name]; still {
-			continue
-		}
-
-		if err := g.whole(Deleted, e, prefix+e.Name, visit); err != nil {
+		if err != nil {
 			return err
 		}
 	}
@@ -114,32 +95,12 @@ func (g *Graph) whole(kind ChangeKind, e object.TreeEntry, path string, visit vi
 	})
 }
 
-// entriesByName indexes a tree's entries. The zero hash indexes as an empty
+// entriesOrEmpty is a tree's entries, with the zero hash standing for an empty
 // tree, which is how an added or removed subtree is expanded.
-func (g *Graph) entriesByName(h plumbing.Hash) (map[string]object.TreeEntry, error) {
+func (g *Graph) entriesOrEmpty(h plumbing.Hash) ([]object.TreeEntry, error) {
 	if h.IsZero() {
-		return map[string]object.TreeEntry{}, nil
+		return nil, nil
 	}
 
-	entries, err := g.entries(h)
-	if err != nil {
-		return nil, err
-	}
-
-	out := make(map[string]object.TreeEntry, len(entries))
-	for _, e := range entries {
-		out[e.Name] = e
-	}
-
-	return out, nil
-}
-
-// ordered returns a tree's entries in the order it holds them, which is git's,
-// and nothing for the zero hash.
-func (g *Graph) ordered(h plumbing.Hash) []object.TreeEntry {
-	if h.IsZero() {
-		return nil
-	}
-
-	return g.trees[h]
+	return g.entries(h)
 }
