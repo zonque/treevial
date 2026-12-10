@@ -3,8 +3,8 @@ module github.com/zonque/treevial
 go 1.26.0
 
 require (
-	github.com/go-git/go-git/v5 v5.19.3
-	golang.org/x/sys v0.49.0
+	github.com/go-git/go-git/v5 v5.19.4
+	golang.org/x/sys v0.51.0
 	google.golang.org/protobuf v1.36.12
 )
 
@@ -16,9 +16,9 @@ require (
 	github.com/go-git/gcfg v1.5.1-0.20230307220236-3a3c6141e376 // indirect
 	github.com/go-git/go-billy/v5 v5.9.2 // indirect
 	github.com/jbenet/go-context v0.0.0-20150711004518-d14ea06fba99 // indirect
-	github.com/pjbgf/sha1cd v0.7.0 // indirect
-	github.com/sergi/go-diff v1.4.0 // indirect
-	golang.org/x/crypto v0.58.0 // indirect
-	golang.org/x/net v0.62.0 // indirect
+	github.com/pjbgf/sha1cd v0.8.0 // indirect
+	github.com/sergi/go-diff v1.4.5 // indirect
+	golang.org/x/crypto v0.61.0 // indirect
+	golang.org/x/net v0.65.0 // indirect
 	gopkg.in/warnings.v0 v0.1.2 // indirect
 )
