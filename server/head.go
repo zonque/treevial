@@ -59,50 +59,83 @@ var (
 	ErrNotAdvancing = errors.New("treevial/server: head does not advance")
 )
 
-// refState is everything the server holds for one ref: the objects behind it,
-// the hash it points at, and the subscribers following it. It outlives any one
-// connection — the first subscriber brings it into being and the last one to
-// leave takes it away again.
-type refState struct {
-	// ready is closed once the provider has answered. prepared and err are
-	// written before that and only read after it.
-	ready    chan struct{}
-	prepared bool
-	err      error
+// phase is where a ref stands in its life. A published ref is born live and
+// stays so until it is unpublished. A provider-backed one goes
+//
+//	preparing ──► live ──► retiring ──► (gone from the registry)
+//	    │
+//	    └──► failed ──► (gone from the registry)
+//
+// preparing while [Provider.Prepare] runs, live while it has subscribers, and
+// retiring while [Provider.Release] runs after its last one has left. The
+// entry stays in the registry while it retires, so the ref cannot be prepared
+// again until its release is done; a failed one is taken out at once, so the
+// next client to ask has the provider tried again.
+type phase int
 
-	// retiring is set when the last subscriber has gone and the provider is
-	// being given its data back; retired is closed once that has happened.
-	// Together they keep a ref from being prepared again while its previous
-	// release is still running. Both, like members, are guarded by the
-	// server's mutex: they change as connections come and go, which is the
-	// registry's business rather than this value's.
-	retiring bool
-	retired  chan struct{}
-	members  map[*subscriber]struct{}
+const (
+	preparing phase = iota
+	live
+	failed
+	retiring
+)
+
+// refState is everything the server holds for one ref: the objects behind it,
+// the head they are at, and the subscribers following it.
+//
+// Two locks guard it, and they are taken in this order, never the other:
+// the server's mutex, then the ref's own, then a subscriber's. The server's
+// guards what changes as connections come and go — the phase and the members
+// — and the ref's guards what changes as the ref moves: its head and store.
+type refState struct {
 	// published says the application holds this ref, so no provider is
 	// asked for it, no release is made of it, and it outlives every
 	// subscription to it. Set before the entry is reachable and never
 	// written again.
 	published bool
 
+	// phase and members are guarded by the server's mutex.
+	phase   phase
+	members map[*subscriber]struct{}
+
+	// ready is closed as the ref leaves preparing, and err says why it
+	// failed if it did; err is written before ready is closed and only
+	// read after. retired is closed once a retiring ref is gone.
+	ready   chan struct{}
+	err     error
+	retired chan struct{}
+
 	mu    sync.Mutex
 	head  Head
 	store *objects.Store
-	// sequenced says whether this ref is ordered, and installed whether
-	// anybody has given it a head at all. The kind is fixed by whichever of
-	// the provider and the application installs one first: a SetHead may
-	// arrive while a preparation is still running, and must not block
-	// waiting for it.
-	sequenced bool
+	// installed says whether anybody has given the ref a head yet. Until
+	// then it is neither sequenced nor not: the first head installed —
+	// the provider's or the application's, whichever comes first, since
+	// a SetHead may arrive while a preparation is running — decides.
 	installed bool
 }
 
+// newRefState returns a ref about to be prepared.
 func newRefState() *refState {
 	return &refState{
 		ready:   make(chan struct{}),
 		retired: make(chan struct{}),
 		members: map[*subscriber]struct{}{},
 	}
+}
+
+// newPublished returns a ref the application holds, complete and live before
+// anything else can see it.
+func newPublished(store *objects.Store, head Head) *refState {
+	st := newRefState()
+	st.published = true
+	st.phase = live
+	st.store = store
+	st.head = head
+	st.installed = true
+	close(st.ready)
+
+	return st
 }
 
 // current returns the objects behind the ref and the head they are at, which
@@ -116,21 +149,7 @@ func (st *refState) current() (*objects.Store, Head) {
 	return st.store, st.head
 }
 
-// currentHead returns the head alone, for a caller with no use for the store.
-func (st *refState) currentHead() Head {
-	_, head := st.current()
-
-	return head
-}
-
-// currentStore returns the objects alone, for a caller with no use for the head.
-func (st *refState) currentStore() *objects.Store {
-	store, _ := st.current()
-
-	return store
-}
-
-// setStore installs the objects behind the ref.
+// setStore replaces the objects behind the ref and leaves its head alone.
 func (st *refState) setStore(store *objects.Store) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
@@ -138,91 +157,76 @@ func (st *refState) setStore(store *objects.Store) {
 	st.store = store
 }
 
-// moveHead points the ref at head if head is allowed to move it, and says
-// whether it did. Every subscriber following the ref is behind until it says
-// otherwise.
+// check reports whether head would move this ref: nil if it would,
+// [ErrNotAdvancing] if a sequenced ref has already reached it, and a refusal
+// if it is of the other kind from the heads the ref already has. The caller
+// holds st.mu.
 //
 // A sequenced ref moves only forward: a head at a sequence the ref has reached
 // already is a re-delivered one, and taking it would announce a state the
 // subscribers have been told about. An unsequenced ref moves unconditionally,
 // because with nothing to compare there is no way to tell which of two heads
 // is the newer — which is what an ordinal is for.
-func (st *refState) moveHead(head Head) (bool, error) {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-
-	return st.move(head)
-}
-
-// move is moveHead with the ref's lock already held, so that a caller which
-// has other things to do under it — installing a store alongside the head —
-// does them in the same breath.
-func (st *refState) move(head Head) (bool, error) {
+func (st *refState) check(head Head) error {
 	if !st.installed {
-		st.head = head
-		st.sequenced = head.Sequence != 0
-		st.installed = true
-
-		return true, nil
+		return nil
 	}
 
-	if err := st.allows(head); err != nil {
-		return false, err
-	}
+	sequenced := st.head.Sequence != 0
 
-	if st.sequenced && head.Sequence <= st.head.Sequence {
-		return false, nil
-	}
-
-	st.head = head
-
-	return true, nil
-}
-
-// allows reports why head could not move this ref, or nil if it could — which
-// covers a head that is simply not newer, since that is not an error in every
-// caller's eyes. The caller holds st.mu.
-func (st *refState) allows(head Head) error {
-	if st.installed && st.sequenced != (head.Sequence != 0) {
+	switch {
+	case sequenced != (head.Sequence != 0):
 		return treevial.Errorf(treevial.CodeInvalid,
 			"a %s head on a %s ref: ordering across a mixture is undefined",
-			kind(head.Sequence != 0), kind(st.sequenced))
-	}
-
-	return nil
-}
-
-// wouldMove reports whether head is one this ref would take, without taking
-// it: what [Server.Sweep] asks of every named head before it installs any of
-// them.
-func (st *refState) wouldMove(head Head) error {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-
-	if err := st.allows(head); err != nil {
-		return err
-	}
-
-	if st.installed && st.sequenced && head.Sequence <= st.head.Sequence {
+			kind(head.Sequence != 0), kind(sequenced))
+	case sequenced && head.Sequence <= st.head.Sequence:
 		return ErrNotAdvancing
 	}
 
 	return nil
 }
 
-// install puts the objects and the head in place together, and says whether
-// the head moved. A sweep replaces a ref's store whether or not its head
-// moves, so the two are not the same question.
+// admits is check for a caller that holds no lock of the ref's: what
+// [Server.Sweep] asks of every named head before it installs any of them.
+func (st *refState) admits(head Head) error {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+
+	return st.check(head)
+}
+
+// install puts head in place if it moves the ref, and store — unless it is
+// nil — whether or not it does, since a sweep or a preparation replaces a
+// ref's objects even when the application has already moved its head past
+// what they were built for. It reports whether the head moved.
+//
+// A head of the wrong kind is refused and changes nothing; one that merely
+// does not advance is not an error here, because that is not an error in
+// every caller's eyes.
 func (st *refState) install(store *objects.Store, head Head) (bool, error) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 
-	st.store = store
+	err := st.check(head)
+	if err != nil && !errors.Is(err, ErrNotAdvancing) {
+		return false, err
+	}
 
-	return st.move(head)
+	if store != nil {
+		st.store = store
+	}
+
+	if err != nil {
+		return false, nil
+	}
+
+	st.head = head
+	st.installed = true
+
+	return true, nil
 }
 
-// kind names what moveHead refused, so its message reads as a sentence.
+// kind names what check refused, so its message reads as a sentence.
 func kind(sequenced bool) string {
 	if sequenced {
 		return "sequenced"

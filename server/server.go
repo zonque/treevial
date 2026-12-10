@@ -339,10 +339,7 @@ func (s *Server) SetHead(ref string, head Head) error {
 
 	var following []*subscriber
 	if ok {
-		following = make([]*subscriber, 0, len(st.members))
-		for c := range st.members {
-			following = append(following, c)
-		}
+		following = st.following()
 	}
 	s.mu.Unlock()
 
@@ -350,7 +347,7 @@ func (s *Server) SetHead(ref string, head Head) error {
 		return fmt.Errorf("set head of %q: %w", ref, ErrUnknownRef)
 	}
 
-	moved, err := st.moveHead(head)
+	moved, err := st.install(nil, head)
 	if err != nil {
 		return fmt.Errorf("set head of %q: %w", ref, err)
 	}
@@ -383,21 +380,33 @@ func (s *Server) Head(ref string) (Head, bool) {
 		return Head{}, false
 	}
 
-	return st.currentHead(), true
+	_, head := st.current()
+
+	return head, true
 }
 
-// living returns the state for ref if the ref is one that somebody is
-// subscribed to. An entry being retired — its last subscriber gone, its data
-// on the way back to the provider — stays in the map so the ref cannot be
-// prepared again while that release is still running, but it no longer stands
+// living returns the state for ref if the ref is one this server holds: being
+// prepared or live. A retiring entry stays in the map so the ref cannot be
+// prepared again while its release is still running, but it no longer stands
 // for a ref anyone can read or move. The caller holds s.mu.
 func (s *Server) living(ref string) (*refState, bool) {
 	st, ok := s.refs[ref]
-	if !ok || st.retiring {
+	if !ok || st.phase == retiring {
 		return nil, false
 	}
 
 	return st, true
+}
+
+// following lists the ref's subscribers, so that they can be woken or hung up
+// on once the server's lock is let go. The caller holds s.mu.
+func (st *refState) following() []*subscriber {
+	out := make([]*subscriber, 0, len(st.members))
+	for c := range st.members {
+		out = append(out, c)
+	}
+
+	return out
 }
 
 // Subscribers snapshots the connected subscribers, one entry per connection.
@@ -412,19 +421,10 @@ func (s *Server) Subscribers() []Subscription {
 
 	for _, st := range s.refs {
 		// A ref whose data is still being prepared has nothing to report
-		// yet, and one whose preparation failed never will.
-		select {
-		case <-st.ready:
-		default:
-			continue
-		}
-
-		if !st.prepared {
-			continue
-		}
-
-		for c := range st.members {
-			connected = append(connected, c)
+		// yet, one whose preparation failed never will, and the members
+		// of one that is retiring have all gone.
+		if st.phase == live {
+			connected = append(connected, st.following()...)
 		}
 	}
 	s.mu.Unlock()
@@ -581,7 +581,7 @@ func (s *Server) connect(
 		s.mu.Lock()
 		st, following := s.refs[ref]
 
-		if following && st.retiring {
+		if following && st.phase == retiring {
 			// The last subscriber has just left and the provider is
 			// being given this ref's data back. Let that finish, then
 			// start again from a clean slate.
@@ -634,7 +634,7 @@ func (s *Server) connect(
 	// whole tree rather than refused a delta that cannot be computed. A
 	// resend is a superset and never silently short, which is the direction
 	// that matters.
-	if !c.held().IsZero() && !c.state.currentStore().Has(c.held()) {
+	if store, _ := c.state.current(); !c.held().IsZero() && !store.Has(c.held()) {
 		c.reset()
 	}
 
@@ -649,36 +649,30 @@ func (s *Server) connect(
 func (s *Server) prepare(st *refState, ref string) {
 	store, head, err := s.provider.Prepare(ref)
 
-	if err != nil {
-		st.err = treevial.Errorf(treevial.CodeInternal,
-			"prepare data for %q: %v", ref, err)
-		s.forget(ref, st)
-	} else if _, err := st.moveHead(head); err != nil {
-		// The application has already given this ref a head of the other
-		// kind, so which of the two is newer has no answer. Refusing the
-		// subscriber says so; serving it would not.
-		st.err = treevial.Errorf(treevial.CodeInternal,
-			"prepare data for %q: %v", ref, err)
-		s.forget(ref, st)
-	} else {
-		// A head that does not advance is not a failure: the application
-		// has moved this ref past what the provider built, and the ref is
-		// where it should be.
-		st.setStore(store)
-		st.prepared = true
+	// A head that does not advance is not a failure: the application has
+	// moved this ref past what the provider built, and the ref is where it
+	// should be. One of the other kind is, since which of the two is newer
+	// has no answer — refusing the subscriber says so; serving it would not.
+	if err == nil {
+		_, err = st.install(store, head)
 	}
 
-	close(st.ready)
-}
-
-// forget drops a ref whose preparation failed, so that the next client to ask
-// for it has the provider tried again rather than inheriting this answer.
-func (s *Server) forget(ref string, st *refState) {
 	s.mu.Lock()
-	if s.refs[ref] == st {
-		delete(s.refs, ref)
+	if err != nil {
+		st.err = treevial.Errorf(treevial.CodeInternal, "prepare data for %q: %v", ref, err)
+		st.phase = failed
+
+		// Taken out at once, so that the next client to ask for it has
+		// the provider tried again rather than inheriting this answer.
+		if s.refs[ref] == st {
+			delete(s.refs, ref)
+		}
+	} else {
+		st.phase = live
 	}
 	s.mu.Unlock()
+
+	close(st.ready)
 }
 
 // disconnect is the other half of connect: it runs when a subscriber's
@@ -689,15 +683,16 @@ func (s *Server) disconnect(c *subscriber) {
 
 	s.mu.Lock()
 	delete(st.members, c)
-	// Only this ref's last subscriber retires it, and only while the entry
-	// is still the one it joined. A published ref is not retired by anybody
-	// leaving: the application holds it, not its subscribers.
-	last := !st.published && len(st.members) == 0 && s.refs[c.ref] == st
+	// Only a live ref's last subscriber retires it. A published ref is not
+	// retired by anybody leaving: the application holds it, not its
+	// subscribers. A failed one has already left the registry, and never
+	// had anything for the provider to take back.
+	last := !st.published && st.phase == live && len(st.members) == 0
 	if last {
-		// The entry stays in place, marked, until the provider has been
-		// given its data back, so the ref cannot be prepared again while
-		// this release is still running.
-		st.retiring = true
+		// The entry stays in place until the provider has been given its
+		// data back, so the ref cannot be prepared again while this
+		// release is still running.
+		st.phase = retiring
 	}
 	s.mu.Unlock()
 
@@ -712,9 +707,7 @@ func (s *Server) disconnect(c *subscriber) {
 		return
 	}
 
-	if st.prepared {
-		s.provider.Release(c.ref)
-	}
+	s.provider.Release(c.ref)
 
 	s.mu.Lock()
 	if s.refs[c.ref] == st {

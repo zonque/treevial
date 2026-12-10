@@ -7,7 +7,6 @@ import (
 	"fmt"
 
 	"github.com/zonque/treevial"
-	"github.com/zonque/treevial/internal/wire"
 	"github.com/zonque/treevial/objects"
 )
 
@@ -41,30 +40,19 @@ func (s *Server) Publish(ref string, store *objects.Store, head Head) error {
 		return treevial.Errorf(treevial.CodeInvalid, "publish %q: a nil store", ref)
 	}
 
-	st := newRefState()
-	st.published = true
-	st.prepared = true
-	st.setStore(store)
+	// Complete before it is reachable, so nothing can see a published ref
+	// without its store and head. A fresh ref takes any head, which is
+	// what decides whether it is sequenced.
+	st := newPublished(store, head)
 
 	s.mu.Lock()
-	if _, held := s.refs[ref]; held {
-		s.mu.Unlock()
+	defer s.mu.Unlock()
 
+	if _, held := s.refs[ref]; held {
 		return fmt.Errorf("publish %q: %w", ref, ErrRefHeld)
 	}
+
 	s.refs[ref] = st
-	s.mu.Unlock()
-
-	// Installed before the head is checked so that nothing else can take
-	// the ref in between, and taken back out rather than left behind if the
-	// head is refused.
-	if _, err := st.moveHead(head); err != nil {
-		s.forget(ref, st)
-
-		return fmt.Errorf("publish %q: %w", ref, err)
-	}
-
-	close(st.ready)
 
 	return nil
 }
@@ -130,7 +118,7 @@ func (s *Server) Sweep(store *objects.Store, heads map[string]Head) (int, error)
 	for ref, st := range published {
 		head, named := heads[ref]
 		if !named {
-			head = st.currentHead()
+			_, head = st.current()
 		}
 
 		if !head.Hash.IsZero() && !store.Has(head.Hash) {
@@ -139,7 +127,7 @@ func (s *Server) Sweep(store *objects.Store, heads map[string]Head) (int, error)
 		}
 
 		if named {
-			if err := st.wouldMove(head); err != nil {
+			if err := st.admits(head); err != nil {
 				return 0, fmt.Errorf("sweep %q: %w", ref, err)
 			}
 		}
@@ -202,16 +190,13 @@ func (s *Server) Unpublish(ref string) error {
 
 	delete(s.refs, ref)
 
-	conns := make([]*wire.Conn, 0, len(st.members))
-	for c := range st.members {
-		conns = append(conns, c.conn)
-	}
+	following := st.following()
 	s.mu.Unlock()
 
 	// Closing the connection is what ends a subscription, whichever side
 	// does it: the goroutine serving it notices on its next read or write.
-	for _, conn := range conns {
-		conn.Close()
+	for _, c := range following {
+		c.conn.Close()
 	}
 
 	return nil

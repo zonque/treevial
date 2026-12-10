@@ -119,9 +119,8 @@ type subscriber struct {
 }
 
 func (c *subscriber) snapshot() Subscription {
-	c.mu.Lock()
-	synced := c.synced
-	c.mu.Unlock()
+	synced := c.held()
+	_, head := c.state.current()
 
 	// The connection keeps its own tally and is safe to ask at any time, so
 	// the byte counts need no locking of their own.
@@ -129,7 +128,7 @@ func (c *subscriber) snapshot() Subscription {
 		Ref:      c.ref,
 		ClientID: c.clientID,
 		Addr:     c.addr,
-		Head:     c.state.currentHead(),
+		Head:     head,
 		Synced:   synced,
 		Sent:     c.conn.BytesWritten(),
 		Received: c.conn.BytesRead(),
@@ -153,7 +152,7 @@ func (c *subscriber) held() plumbing.Hash {
 // is stale, exactly as one naming an earlier head is, and is dropped the same
 // way.
 func (c *subscriber) ack(store *objects.Store, hash plumbing.Hash) {
-	if store != c.state.currentStore() {
+	if current, _ := c.state.current(); store != current {
 		return
 	}
 
